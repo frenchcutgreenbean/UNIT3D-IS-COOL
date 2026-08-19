@@ -1,6 +1,6 @@
 // ==UserScript==
 // @name         Add-Meta-Ratings
-// @version      0.4
+// @version      0.5
 // @description  Add Ratings from various meta providers to the torrent page.
 // @match        *://*/torrents/*
 // @match        *://*/requests/*
@@ -11,6 +11,8 @@
 // @updateURL    https://github.com/frenchcutgreenbean/UNIT3D-IS-COOL/raw/main/add-ratings.user.js
 // @downloadURL  https://github.com/frenchcutgreenbean/UNIT3D-IS-COOL/raw/main/add-ratings.user.js
 // @grant        GM.xmlHttpRequest
+// @connect      api.graphql.imdb.com
+// @connect      letterboxd.com
 // ==/UserScript==
 
 (function () {
@@ -27,8 +29,9 @@
     if (!a) return;
     let id = a.href.match(/tt\d+/)[0];
     if (id) {
-      handleIMDB(id)
-      handleLetterboxd(id);
+      // allSettled prevents a failed provider from blocking the other one or
+      // surfacing as an uncaught promise rejection in the console.
+      void Promise.allSettled([handleIMDB(id), handleLetterboxd(id)]);
     }
   }
 
@@ -133,11 +136,13 @@
                 const ratingValue = aggregateRating.ratingValue;
                 const ratingCount = aggregateRating.ratingCount;
                 buildElement(siteName, response.finalUrl, letterboxdLogo, ratingValue, ratingCount);
+                resolve();
+                return;
               }
             } else {
               console.log("Letterboxd data not found.");
-              return;
             }
+            resolve();
           } else {
             console.log(
               "Failed to fetch the webpage. Status:",
@@ -155,30 +160,50 @@
   }
 
   function handleIMDB(id) {
-    const apiUrl = `https://api.imdbapi.dev/titles/${id}`;
+    const apiUrl = "https://api.graphql.imdb.com/";
     const siteName = "IMDb";
     const imdbURL = `https://www.imdb.com/title/${id}`;
+    const query = `
+      query Ratings($id: ID!) {
+        title(id: $id) {
+          ratingsSummary {
+            aggregateRating
+            voteCount
+          }
+        }
+      }
+    `;
+
     return new Promise((resolve, reject) => {
       GM.xmlHttpRequest({
-        method: "GET",
+        method: "POST",
         url: apiUrl,
+        headers: {
+          "Content-Type": "application/json",
+          "X-Imdb-Client-Name": "imdb-web-next-localized",
+        },
+        data: JSON.stringify({ query, variables: { id } }),
         onload: function (response) {
           if (response.status === 200) {
-            const responseText = response.responseText;
-            const jsonData = JSON.parse(responseText);
-            if (jsonData && jsonData.rating) {
-              const ratingValue = jsonData.rating.aggregateRating;
-              const ratingCount = jsonData.rating.voteCount || "N/A";
-              buildElement(siteName, imdbURL, imdbLogo, ratingValue, ratingCount);
-            } else {
-              console.log("IMDb data not found.");
+            try {
+              const jsonData = JSON.parse(response.responseText);
+              const rating = jsonData?.data?.title?.ratingsSummary;
+
+              if (rating?.aggregateRating != null) {
+                const ratingCount = rating.voteCount || "N/A";
+                buildElement(siteName, imdbURL, imdbLogo, rating.aggregateRating, ratingCount);
+              } else {
+                console.log("IMDb data not found.", jsonData?.errors || "");
+              }
+              resolve();
+            } catch (error) {
+              console.error("Failed to parse the IMDb response:", error);
+              reject(error);
             }
           } else {
-            console.log(
-              "Failed to fetch the webpage. Status:",
-              response.status
-            );
-            reject(`Failed to fetch the webpage. Status: ${response.status}`);
+            const error = new Error(`IMDb request failed with status ${response.status}`);
+            console.error(error.message, response);
+            reject(error);
           }
         },
         onerror: function (error) {
