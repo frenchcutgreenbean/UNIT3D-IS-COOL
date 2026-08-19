@@ -1,6 +1,6 @@
 // ==UserScript==
 // @name         Add-Meta-Ratings
-// @version      0.5
+// @version      0.6
 // @description  Add Ratings from various meta providers to the torrent page.
 // @match        *://*/torrents/*
 // @match        *://*/requests/*
@@ -11,12 +11,41 @@
 // @updateURL    https://github.com/frenchcutgreenbean/UNIT3D-IS-COOL/raw/main/add-ratings.user.js
 // @downloadURL  https://github.com/frenchcutgreenbean/UNIT3D-IS-COOL/raw/main/add-ratings.user.js
 // @grant        GM.xmlHttpRequest
+// @grant        GM.getValue
+// @grant        GM.setValue
 // @connect      api.graphql.imdb.com
 // @connect      letterboxd.com
 // ==/UserScript==
 
 (function () {
   "use strict";
+
+  const cacheTTL = 12 * 60 * 60 * 1000;
+
+  async function getCachedRating(siteName, id) {
+    try {
+      const cached = await GM.getValue(`rating:${siteName}:${id}`, null);
+      if (cached && Date.now() - cached.cachedAt < cacheTTL) {
+        return cached;
+      }
+    } catch (error) {
+      console.warn(`Could not read the ${siteName} rating cache:`, error);
+    }
+    return null;
+  }
+
+  async function setCachedRating(siteName, id, rating, count, url) {
+    try {
+      await GM.setValue(`rating:${siteName}:${id}`, {
+        rating,
+        count,
+        url,
+        cachedAt: Date.now(),
+      });
+    } catch (error) {
+      console.warn(`Could not update the ${siteName} rating cache:`, error);
+    }
+  }
 
   function addStyle(css) {
     const style = document.createElement("style");
@@ -113,15 +142,22 @@
     console.log(`Added ${siteName} rating: ${rating} / ${count} Votes`);
   }
 
-  function handleLetterboxd(id) {
+  async function handleLetterboxd(id) {
     const letterboxdURL = "https://letterboxd.com/imdb/";
     const siteName = "Letterboxd";
     const url = `${letterboxdURL}${id}`;
+
+    const cached = await getCachedRating(siteName, id);
+    if (cached) {
+      buildElement(siteName, cached.url, letterboxdLogo, cached.rating, cached.count);
+      return;
+    }
+
     return new Promise((resolve, reject) => {
       GM.xmlHttpRequest({
         method: "GET",
         url: url,
-        onload: function (response) {
+        onload: async function (response) {
           if (response.status === 200) {
             const responseText = response.responseText;
             // Get the relevant info from the response
@@ -135,6 +171,7 @@
                 console.log("Letterboxd data found.");
                 const ratingValue = aggregateRating.ratingValue;
                 const ratingCount = aggregateRating.ratingCount;
+                await setCachedRating(siteName, id, ratingValue, ratingCount, response.finalUrl);
                 buildElement(siteName, response.finalUrl, letterboxdLogo, ratingValue, ratingCount);
                 resolve();
                 return;
@@ -159,7 +196,7 @@
     });
   }
 
-  function handleIMDB(id) {
+  async function handleIMDB(id) {
     const apiUrl = "https://api.graphql.imdb.com/";
     const siteName = "IMDb";
     const imdbURL = `https://www.imdb.com/title/${id}`;
@@ -174,6 +211,12 @@
       }
     `;
 
+    const cached = await getCachedRating(siteName, id);
+    if (cached) {
+      buildElement(siteName, cached.url, imdbLogo, cached.rating, cached.count);
+      return;
+    }
+
     return new Promise((resolve, reject) => {
       GM.xmlHttpRequest({
         method: "POST",
@@ -183,7 +226,7 @@
           "X-Imdb-Client-Name": "imdb-web-next-localized",
         },
         data: JSON.stringify({ query, variables: { id } }),
-        onload: function (response) {
+        onload: async function (response) {
           if (response.status === 200) {
             try {
               const jsonData = JSON.parse(response.responseText);
@@ -191,6 +234,7 @@
 
               if (rating?.aggregateRating != null) {
                 const ratingCount = rating.voteCount || "N/A";
+                await setCachedRating(siteName, id, rating.aggregateRating, ratingCount, imdbURL);
                 buildElement(siteName, imdbURL, imdbLogo, rating.aggregateRating, ratingCount);
               } else {
                 console.log("IMDb data not found.", jsonData?.errors || "");
