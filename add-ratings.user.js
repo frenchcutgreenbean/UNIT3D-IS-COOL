@@ -1,6 +1,6 @@
 // ==UserScript==
 // @name         Add-Meta-Ratings
-// @version      0.4
+// @version      0.6
 // @description  Add Ratings from various meta providers to the torrent page.
 // @match        *://*/torrents/*
 // @match        *://*/requests/*
@@ -11,10 +11,41 @@
 // @updateURL    https://github.com/frenchcutgreenbean/UNIT3D-IS-COOL/raw/main/add-ratings.user.js
 // @downloadURL  https://github.com/frenchcutgreenbean/UNIT3D-IS-COOL/raw/main/add-ratings.user.js
 // @grant        GM.xmlHttpRequest
+// @grant        GM.getValue
+// @grant        GM.setValue
+// @connect      api.graphql.imdb.com
+// @connect      letterboxd.com
 // ==/UserScript==
 
 (function () {
   "use strict";
+
+  const cacheTTL = 12 * 60 * 60 * 1000;
+
+  async function getCachedRating(siteName, id) {
+    try {
+      const cached = await GM.getValue(`rating:${siteName}:${id}`, null);
+      if (cached && Date.now() - cached.cachedAt < cacheTTL) {
+        return cached;
+      }
+    } catch (error) {
+      console.warn(`Could not read the ${siteName} rating cache:`, error);
+    }
+    return null;
+  }
+
+  async function setCachedRating(siteName, id, rating, count, url) {
+    try {
+      await GM.setValue(`rating:${siteName}:${id}`, {
+        rating,
+        count,
+        url,
+        cachedAt: Date.now(),
+      });
+    } catch (error) {
+      console.warn(`Could not update the ${siteName} rating cache:`, error);
+    }
+  }
 
   function addStyle(css) {
     const style = document.createElement("style");
@@ -27,8 +58,9 @@
     if (!a) return;
     let id = a.href.match(/tt\d+/)[0];
     if (id) {
-      handleIMDB(id)
-      handleLetterboxd(id);
+      // allSettled prevents a failed provider from blocking the other one or
+      // surfacing as an uncaught promise rejection in the console.
+      void Promise.allSettled([handleIMDB(id), handleLetterboxd(id)]);
     }
   }
 
@@ -110,15 +142,22 @@
     console.log(`Added ${siteName} rating: ${rating} / ${count} Votes`);
   }
 
-  function handleLetterboxd(id) {
+  async function handleLetterboxd(id) {
     const letterboxdURL = "https://letterboxd.com/imdb/";
     const siteName = "Letterboxd";
     const url = `${letterboxdURL}${id}`;
+
+    const cached = await getCachedRating(siteName, id);
+    if (cached) {
+      buildElement(siteName, cached.url, letterboxdLogo, cached.rating, cached.count);
+      return;
+    }
+
     return new Promise((resolve, reject) => {
       GM.xmlHttpRequest({
         method: "GET",
         url: url,
-        onload: function (response) {
+        onload: async function (response) {
           if (response.status === 200) {
             const responseText = response.responseText;
             // Get the relevant info from the response
@@ -132,12 +171,15 @@
                 console.log("Letterboxd data found.");
                 const ratingValue = aggregateRating.ratingValue;
                 const ratingCount = aggregateRating.ratingCount;
+                await setCachedRating(siteName, id, ratingValue, ratingCount, response.finalUrl);
                 buildElement(siteName, response.finalUrl, letterboxdLogo, ratingValue, ratingCount);
+                resolve();
+                return;
               }
             } else {
               console.log("Letterboxd data not found.");
-              return;
             }
+            resolve();
           } else {
             console.log(
               "Failed to fetch the webpage. Status:",
@@ -154,31 +196,58 @@
     });
   }
 
-  function handleIMDB(id) {
-    const apiUrl = `https://api.imdbapi.dev/titles/${id}`;
+  async function handleIMDB(id) {
+    const apiUrl = "https://api.graphql.imdb.com/";
     const siteName = "IMDb";
     const imdbURL = `https://www.imdb.com/title/${id}`;
+    const query = `
+      query Ratings($id: ID!) {
+        title(id: $id) {
+          ratingsSummary {
+            aggregateRating
+            voteCount
+          }
+        }
+      }
+    `;
+
+    const cached = await getCachedRating(siteName, id);
+    if (cached) {
+      buildElement(siteName, cached.url, imdbLogo, cached.rating, cached.count);
+      return;
+    }
+
     return new Promise((resolve, reject) => {
       GM.xmlHttpRequest({
-        method: "GET",
+        method: "POST",
         url: apiUrl,
-        onload: function (response) {
+        headers: {
+          "Content-Type": "application/json",
+          "X-Imdb-Client-Name": "imdb-web-next-localized",
+        },
+        data: JSON.stringify({ query, variables: { id } }),
+        onload: async function (response) {
           if (response.status === 200) {
-            const responseText = response.responseText;
-            const jsonData = JSON.parse(responseText);
-            if (jsonData && jsonData.rating) {
-              const ratingValue = jsonData.rating.aggregateRating;
-              const ratingCount = jsonData.rating.voteCount || "N/A";
-              buildElement(siteName, imdbURL, imdbLogo, ratingValue, ratingCount);
-            } else {
-              console.log("IMDb data not found.");
+            try {
+              const jsonData = JSON.parse(response.responseText);
+              const rating = jsonData?.data?.title?.ratingsSummary;
+
+              if (rating?.aggregateRating != null) {
+                const ratingCount = rating.voteCount || "N/A";
+                await setCachedRating(siteName, id, rating.aggregateRating, ratingCount, imdbURL);
+                buildElement(siteName, imdbURL, imdbLogo, rating.aggregateRating, ratingCount);
+              } else {
+                console.log("IMDb data not found.", jsonData?.errors || "");
+              }
+              resolve();
+            } catch (error) {
+              console.error("Failed to parse the IMDb response:", error);
+              reject(error);
             }
           } else {
-            console.log(
-              "Failed to fetch the webpage. Status:",
-              response.status
-            );
-            reject(`Failed to fetch the webpage. Status: ${response.status}`);
+            const error = new Error(`IMDb request failed with status ${response.status}`);
+            console.error(error.message, response);
+            reject(error);
           }
         },
         onerror: function (error) {
